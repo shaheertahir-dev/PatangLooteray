@@ -106,6 +106,11 @@ public class PlayerController : MonoBehaviour
             ? eyePosition + transform.forward * 0.6f
             : eyePosition - rotation * Vector3.forward * cameraDistance;
 
+        // If a wall is between the player and the camera, move the camera in front of the wall
+        Vector3 back = position - eyePosition;
+        if (!isFirstPerson && Physics.Raycast(eyePosition, back, out RaycastHit hit, back.magnitude, ~0, QueryTriggerInteraction.Ignore))
+            position = hit.point - back.normalized * 0.2f;
+
         playerCamera.SetPositionAndRotation(position, rotation);
     }
 }
