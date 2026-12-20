@@ -1,0 +1,550 @@
+using System.Collections;
+using System.Collections.Generic;
+using TMPro;
+using UnityEngine;
+using UnityEngine.EventSystems;
+using UnityEngine.InputSystem;
+using UnityEngine.SceneManagement;
+
+public class DeliveryManager : MonoBehaviour
+{
+    public Kite kitePrefab;
+    public Transform player;
+    public TMP_Text moneyText;
+    public TMP_Text timerText;
+    public TMP_Text messageText;
+    public ParticleSystem catchEffect;
+
+    public int targetAmount = 2000;
+    public int payPerKite = 200;
+    public float roundTime = 120f;
+    public float deliveryTime = 30f;
+    public float throwForce = 6f;
+    public int maxSpeedBonus = 150;      // extra Rs for a very fast delivery
+    public float goldenChance = 0.5f;    // chance of a golden kite in round 3 and later
+    public int goldenMultiplier = 2;     // golden kite pays double
+
+    // Two points per floor: ground, first, second
+    private readonly Vector3[] spawnPoints =
+    {
+        new Vector3(-6f, 1f, 5f), new Vector3(6f, 1f, 5f),
+        new Vector3(-3f, 5.2f, 17f), new Vector3(3f, 5.2f, 17f),
+        new Vector3(-3f, 9.2f, 17f), new Vector3(3f, 9.2f, 17f)
+    };
+
+    private Kite[] kites;
+    private int remaining;
+    private int carriedIndex = -1;
+    private int targetFloor;
+    private float roundLeft;
+    private float deliveryLeft;
+    private bool roundActive;
+    private bool finished;
+
+    // Step 1: combo, speed bonus, automatic round start with a countdown
+    private int streak;                  // deliveries in a row without a mistake
+    private bool countdownRunning;
+    private TMP_Text popupText;          // big text in the middle: "+Rs 350 FAST!"
+    private TMP_Text comboText;          // combo shown at the top
+    private TMP_Text countdownText;      // 3 - 2 - 1 - GO
+    private Coroutine popupRoutine;
+
+    // Step 2: golden kite and wind gusts
+    private bool carriedGolden;
+    private int roundsStarted;
+    private bool windActive;
+    private float nextWindTime;
+
+    private void Start()
+    {
+        remaining = targetAmount;
+        kites = new Kite[spawnPoints.Length];
+
+        for (int i = 0; i < spawnPoints.Length; i++)
+            SpawnKite(i);
+
+        BuildExtraUi();
+        UpdateMoney();
+        ShowMessage("Get ready!");
+        QueueRound(1f);
+    }
+
+    private void Update()
+    {
+        if (finished) return;
+
+        Keyboard keyboard = Keyboard.current;
+        if (keyboard != null)
+        {
+            if (keyboard.rKey.wasPressedThisFrame) StartRound();
+            if (keyboard.eKey.wasPressedThisFrame) Deliver();
+        }
+
+        // Left mouse click delivers too, but not when the click is on a UI button
+        Mouse mouse = Mouse.current;
+        if (mouse != null && mouse.leftButton.wasPressedThisFrame
+            && !EventSystem.current.IsPointerOverGameObject())
+        {
+            Deliver();
+        }
+
+        if (!roundActive)
+        {
+            timerText.text = "";
+            return;
+        }
+
+        roundLeft -= Time.deltaTime;
+        timerText.text = "Round: " + Mathf.CeilToInt(roundLeft) + "s";
+
+        if (carriedIndex >= 0)
+        {
+            // During a wind gust the delivery timer runs twice as fast
+            deliveryLeft -= Time.deltaTime * (windActive ? 2f : 1f);
+            timerText.text += "   Deliver: " + Mathf.CeilToInt(deliveryLeft) + "s";
+
+            if (deliveryLeft <= 0f) FailDelivery();
+        }
+
+        if (windActive) timerText.text += "   WIND!";
+        else if (Time.time >= nextWindTime) StartCoroutine(WindRoutine());
+
+        if (roundActive && roundLeft <= 0f) EndRound();
+    }
+
+    // A wind gust: a warning, then 3 seconds where the camera view wobbles and a carried kite's timer drains twice as fast
+    private IEnumerator WindRoutine()
+    {
+        windActive = true;
+        nextWindTime = float.MaxValue;
+        ShowPopup("WIND GUST! TIMER DRAINS FASTER", new Color(0.4f, 0.9f, 1f));
+
+        Camera cam = Camera.main;
+        float baseFov = cam != null ? cam.fieldOfView : 60f;
+
+        yield return new WaitForSeconds(0.8f);
+
+        float t = 0f;
+        while (t < 3f && roundActive && !finished)
+        {
+            t += Time.deltaTime;
+            if (cam != null) cam.fieldOfView = baseFov + Mathf.Sin(t * 14f) * 3f;
+            yield return null;
+        }
+
+        if (cam != null) cam.fieldOfView = baseFov;
+        windActive = false;
+        nextWindTime = Time.time + Random.Range(15f, 25f);
+    }
+
+    public void StartRound()
+    {
+        if (finished || roundActive) return;
+
+        List<int> choices = new List<int> { 0, 1, 2, 3, 4, 5 };
+        List<int> picked = new List<int>();
+        int count = Random.Range(2, 5);
+        string floors = "";
+
+        for (int i = 0; i < count; i++)
+        {
+            int pick = Random.Range(0, choices.Count);
+            int index = choices[pick];
+            choices.RemoveAt(pick);
+
+            kites[index].SetRed(true);
+            picked.Add(index);
+            floors += " " + (index / 2);
+        }
+
+        // Round 2 always has a golden kite; after that it comes in some rounds (goldenChance)
+        roundsStarted++;
+        bool wantGolden = roundsStarted == 2 || (roundsStarted > 2 && Random.value < goldenChance);
+        if (wantGolden)
+        {
+            List<int> upper = picked.FindAll(i => i >= 2);
+            if (upper.Count == 0)
+            {
+                // no red kite upstairs yet: turn one upper-floor kite red so the golden one can exist
+                int forced = Random.Range(2, 6);
+                kites[forced].SetRed(true);
+                picked.Add(forced);
+                upper.Add(forced);
+            }
+
+            int g = upper[Random.Range(0, upper.Count)];
+            kites[g].SetGolden();
+            floors = "";
+            foreach (int idx in picked) floors += " " + (idx / 2);
+            floors += "  (GOLD kite on floor " + (g / 2) + "!)";
+        }
+
+        roundActive = true;
+        roundLeft = roundTime;
+        nextWindTime = Time.time + Random.Range(15f, 25f);
+        ShowMessage("Red kites on floor:" + floors);
+    }
+
+    public void TryCollect(Kite kite)
+    {
+        if (finished || carriedIndex >= 0 || !kite.isRed || kite.heldByRival) return;
+
+        carriedIndex = kite.spawnIndex;
+        carriedGolden = kite.isGolden;
+        kites[carriedIndex] = null;
+        PlayEffect(kite.transform.position);
+        Destroy(kite.gameObject);
+
+        targetFloor = (carriedIndex / 2 + Random.Range(1, 3)) % 3;
+        deliveryLeft = carriedGolden ? deliveryTime * 0.6f : deliveryTime;
+
+        player.GetComponent<PlayerAnimation>().PlayGrab();
+        ShowMessage((carriedGolden ? "GOLDEN kite! " : "") + "Deliver to floor " + targetFloor + " and press E");
+    }
+
+    public void Deliver()
+    {
+        if (finished || carriedIndex < 0) return;
+
+        int currentFloor = Mathf.RoundToInt((player.position.y - 1f) / 4f);
+        if (currentFloor != targetFloor)
+        {
+            ShowMessage("Wrong floor. Go to floor " + targetFloor);
+            return;
+        }
+
+        ThrowKite();
+
+        // Pay = base + speed bonus (more time left = bigger bonus), times the combo multiplier
+        float timeFraction = Mathf.Clamp01(deliveryLeft / deliveryTime);
+        int speedBonus = Mathf.RoundToInt(timeFraction * maxSpeedBonus);
+        int multiplier = 1 + Mathf.Min(streak, 2);           // x1, x2, x3
+        int pay = (payPerKite + speedBonus) * multiplier;
+        if (carriedGolden) pay *= goldenMultiplier;
+
+        SpawnKite(carriedIndex);
+        carriedIndex = -1;
+        remaining -= pay;
+        streak++;
+
+        player.GetComponent<PlayerAnimation>().PlayThrow();
+        UpdateMoney();
+
+        string label = "+Rs " + pay;
+        if (timeFraction > 0.6f) label += "  FAST!";
+        if (multiplier > 1) label += "  COMBO x" + multiplier;
+        if (carriedGolden) label += "  GOLDEN x" + goldenMultiplier;
+        ShowPopup(label, carriedGolden ? new Color(1f, 0.84f, 0f) : multiplier > 1 ? new Color(1f, 0.6f, 0.1f) : new Color(1f, 0.9f, 0.2f));
+        carriedGolden = false;
+        ShowMessage("Delivered! Rs " + pay + " earned");
+
+        if (remaining <= 0) Win();
+        else CheckRoundDone();
+    }
+
+    // Throws a green kite with a Rigidbody: AddForce pushes it forward and up, gravity pulls it down
+    private void ThrowKite()
+    {
+        Vector3 start = player.position + player.forward * 1.2f + Vector3.up * 1f;
+
+        Kite thrown = Instantiate(kitePrefab, start, kitePrefab.transform.rotation);
+        thrown.SetRed(false);
+        thrown.GetComponent<Collider>().isTrigger = false;
+
+        Rigidbody body = thrown.gameObject.AddComponent<Rigidbody>();
+        body.AddForce((player.forward + Vector3.up * 0.5f) * throwForce, ForceMode.Impulse);
+        body.AddTorque(Random.insideUnitSphere * 2f, ForceMode.Impulse);
+
+        PlayEffect(start);
+        Destroy(thrown.gameObject, 3f);
+    }
+
+    public Kite GetGroundRedKite()
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            if (kites[i] != null && kites[i].isRed && !kites[i].heldByRival) return kites[i];
+        }
+
+        return null;
+    }
+
+    public bool PlayerCarrying { get { return carriedIndex >= 0; } }
+    public int RoundsStarted { get { return roundsStarted; } }
+
+    // The rival catches you while you carry a kite and takes it: the kite goes back to its spot as a red kite held by the rival
+    public Kite RivalStealFromPlayer()
+    {
+        if (finished || carriedIndex < 0) return null;
+
+        int index = carriedIndex;
+        bool golden = carriedGolden;
+        carriedIndex = -1;
+        carriedGolden = false;
+
+        SpawnKite(index);
+        Kite stolen = kites[index];
+        if (golden) stolen.SetGolden(); else stolen.SetRed(true);
+        stolen.heldByRival = true;
+
+        BreakStreak();
+        ShowMessage("The rival stole the kite you carried! Tackle him to get it back!");
+        ShowPopup("RIVAL STOLE YOUR KITE!", new Color(1f, 0.3f, 0.3f));
+        return stolen;
+    }
+
+    // The rival grabs a red kite: it stays red but cannot be collected by the player any more
+    public bool RivalPickUp(Kite kite)
+    {
+        if (kite == null || !kite.isRed || kite.heldByRival) return false;
+
+        kite.heldByRival = true;
+        ShowMessage("The rival grabbed a kite! Run into him to tackle it back!");
+        ShowPopup("RIVAL GRABBED A KITE!", new Color(1f, 0.55f, 0.1f));
+        return true;
+    }
+
+    // The rival reached his shop: you lose money and your combo
+    public void RivalDelivered(Kite kite)
+    {
+        ReturnKiteToSpawn(kite);
+        kite.SetRed(false);
+        remaining += payPerKite;
+        BreakStreak();
+        UpdateMoney();
+        ShowMessage("The rival delivered a kite! Rs " + payPerKite + " added");
+        ShowPopup("RIVAL DELIVERED!  +Rs " + payPerKite + " DEBT", new Color(1f, 0.3f, 0.3f));
+        CheckRoundDone();
+    }
+
+    // You ran into the rival while he carried the kite: the kite is back and still red
+    public void RivalTackled(Kite kite)
+    {
+        ReturnKiteToSpawn(kite);
+        ShowMessage("Tackled! The kite is back. The rival is stunned.");
+        ShowPopup("TACKLED!", new Color(0.3f, 1f, 0.5f));
+    }
+
+    private void ReturnKiteToSpawn(Kite kite)
+    {
+        kite.heldByRival = false;
+        kite.transform.SetParent(null);
+        kite.transform.position = spawnPoints[kite.spawnIndex];
+        kite.transform.rotation = kitePrefab.transform.rotation;
+    }
+
+    // Plays a one-time particle burst at the given position
+    private void PlayEffect(Vector3 position)
+    {
+        if (catchEffect == null) return;
+        Instantiate(catchEffect, position, Quaternion.identity);
+    }
+
+    private void SpawnKite(int index)
+    {
+        Kite kite = Instantiate(kitePrefab, spawnPoints[index], kitePrefab.transform.rotation);
+        kite.manager = this;
+        kite.spawnIndex = index;
+        kite.SetRed(false);
+        kites[index] = kite;
+    }
+
+    private void FailDelivery()
+    {
+        SpawnKite(carriedIndex);
+        carriedIndex = -1;
+        carriedGolden = false;
+        remaining += payPerKite;
+        BreakStreak();
+        UpdateMoney();
+        ShowMessage("Too late! Rs " + payPerKite + " added");
+        ShowPopup("TOO LATE!", new Color(1f, 0.3f, 0.3f));
+        CheckRoundDone();
+    }
+
+    private void EndRound()
+    {
+        if (carriedIndex >= 0) FailDelivery();
+
+        foreach (Kite kite in kites)
+        {
+            if (kite != null && kite.isRed)
+            {
+                if (kite.heldByRival) ReturnKiteToSpawn(kite);
+                kite.SetRed(false);
+                remaining += payPerKite;
+                BreakStreak();
+            }
+        }
+
+        roundActive = false;
+        UpdateMoney();
+        ShowMessage("Time up! Next round starting...");
+        QueueRound(3f);
+    }
+
+    private void CheckRoundDone()
+    {
+        if (!roundActive || carriedIndex >= 0) return;
+
+        foreach (Kite kite in kites)
+        {
+            if (kite != null && kite.isRed) return;
+        }
+
+        roundActive = false;
+        ShowMessage("Round complete! Next round starting...");
+        QueueRound(3f);
+    }
+
+    private void Win()
+    {
+        finished = true;
+        roundActive = false;
+        timerText.text = "";
+        ShowMessage("Target reached! Going to the rooftops...");
+        ShowPopup("TARGET REACHED!", new Color(0.3f, 1f, 0.5f));
+        Invoke(nameof(LoadNextLevel), 3f);
+    }
+
+    private void LoadNextLevel()
+    {
+        SceneManager.LoadScene("Level2");
+    }
+
+    private void UpdateMoney()
+    {
+        moneyText.text = "Remaining: Rs " + remaining;
+    }
+
+    private void ShowMessage(string message)
+    {
+        messageText.text = message;
+    }
+
+    // ------------------------------------------------------------ combo
+
+    private void BreakStreak()
+    {
+        streak = 0;
+        UpdateCombo();
+    }
+
+    private void UpdateCombo()
+    {
+        comboText.text = streak >= 1 ? "COMBO  x" + (1 + Mathf.Min(streak, 2)) + "   (streak " + streak + ")" : "";
+    }
+
+    // ------------------------------------------------------------ automatic rounds
+
+    // Waits a little, counts 3-2-1-GO, then starts a round (unless the player already started one)
+    private void QueueRound(float wait)
+    {
+        if (finished || countdownRunning) return;
+        StartCoroutine(AutoRoundRoutine(wait));
+    }
+
+    private IEnumerator AutoRoundRoutine(float wait)
+    {
+        countdownRunning = true;
+        yield return new WaitForSeconds(wait);
+
+        for (int i = 3; i > 0; i--)
+        {
+            if (roundActive || finished) break;
+            countdownText.text = i.ToString();
+            countdownText.transform.localScale = Vector3.one * 1.4f;
+            yield return new WaitForSeconds(1f);
+        }
+
+        if (!roundActive && !finished)
+        {
+            countdownText.text = "GO!";
+            StartRound();
+            yield return new WaitForSeconds(0.7f);
+        }
+
+        countdownText.text = "";
+        countdownRunning = false;
+    }
+
+    private void LateUpdate()
+    {
+        if (countdownText != null)
+            countdownText.transform.localScale = Vector3.Lerp(countdownText.transform.localScale, Vector3.one, 8f * Time.deltaTime);
+    }
+
+    // ------------------------------------------------------------ extra UI built by code (nothing to drag in the Inspector)
+
+    private void BuildExtraUi()
+    {
+        Canvas canvas = moneyText.GetComponentInParent<Canvas>();
+        Transform parent = canvas.transform;
+
+        popupText = MakeText(parent, "PopupText", 80f, new Vector2(0.5f, 0.5f), new Vector2(0f, 160f), new Vector2(1400f, 160f));
+        countdownText = MakeText(parent, "CountdownText", 220f, new Vector2(0.5f, 0.5f), new Vector2(0f, 20f), new Vector2(800f, 300f));
+        comboText = MakeText(parent, "ComboText", 44f, new Vector2(0.5f, 1f), new Vector2(0f, -60f), new Vector2(1000f, 70f));
+        comboText.color = new Color(1f, 0.6f, 0.1f);
+        popupText.text = "";
+        countdownText.text = "";
+        comboText.text = "";
+    }
+
+    private TMP_Text MakeText(Transform parent, string objName, float size, Vector2 anchor, Vector2 pos, Vector2 boxSize)
+    {
+        GameObject go = new GameObject(objName, typeof(RectTransform));
+        go.transform.SetParent(parent, false);
+
+        RectTransform rt = go.GetComponent<RectTransform>();
+        rt.anchorMin = anchor;
+        rt.anchorMax = anchor;
+        rt.pivot = new Vector2(0.5f, 0.5f);
+        rt.anchoredPosition = pos;
+        rt.sizeDelta = boxSize;
+
+        TextMeshProUGUI t = go.AddComponent<TextMeshProUGUI>();
+        t.font = moneyText.font;
+        t.fontSize = size;
+        t.fontStyle = FontStyles.Bold;
+        t.alignment = TextAlignmentOptions.Center;
+        t.color = Color.white;
+        t.outlineWidth = 0.25f;
+        t.outlineColor = new Color32(0, 0, 0, 255);
+        t.raycastTarget = false;
+        return t;
+    }
+
+    private void ShowPopup(string text, Color color)
+    {
+        if (popupRoutine != null) StopCoroutine(popupRoutine);
+        popupRoutine = StartCoroutine(PopupRoutine(text, color));
+        UpdateCombo();
+    }
+
+    private IEnumerator PopupRoutine(string text, Color color)
+    {
+        popupText.text = text;
+        popupText.color = color;
+
+        float t = 0f;
+        while (t < 0.25f)
+        {
+            t += Time.deltaTime;
+            float k = Mathf.Clamp01(t / 0.25f);
+            popupText.transform.localScale = Vector3.one * Mathf.Lerp(0.3f, 1.15f, k);
+            yield return null;
+        }
+        popupText.transform.localScale = Vector3.one;
+
+        yield return new WaitForSeconds(1.2f);
+
+        t = 0f;
+        while (t < 0.4f)
+        {
+            t += Time.deltaTime;
+            popupText.color = new Color(color.r, color.g, color.b, 1f - t / 0.4f);
+            yield return null;
+        }
+        popupText.text = "";
+    }
+}

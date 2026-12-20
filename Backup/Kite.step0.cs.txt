@@ -1,0 +1,20 @@
+using UnityEngine;
+
+public class Kite : MonoBehaviour
+{
+    public DeliveryManager manager;
+    public int spawnIndex;
+    public bool isRed;
+
+    public void SetRed(bool value)
+    {
+        isRed = value;
+        GetComponent<Renderer>().material.color = value ? Color.red : Color.green;
+    }
+
+    private void OnTriggerStay(Collider other)
+    {
+        if (manager != null && other.CompareTag("Player"))
+            manager.TryCollect(this);
+    }
+}

@@ -1,0 +1,121 @@
+using UnityEngine;
+using UnityEngine.AI;
+
+// The rival runs to a red kite on the ground floor, PICKS IT UP (it is carried above his head)
+// and walks it home to deliver it. If he delivers, you lose money. If you run into him while he
+// carries the kite, you tackle him: the kite goes back and he is stunned for a few seconds.
+[RequireComponent(typeof(NavMeshAgent))]
+public class RivalAI : MonoBehaviour
+{
+    public DeliveryManager manager;
+    public Animator animator;
+    public float catchDistance = 1f;
+    public float speed = 3.5f;             // slower than the player (5)
+    public float tackleDistance = 1.8f;
+    public float stunTime = 3f;
+    public float stealDistance = 1.5f;     // he can take the kite you carry
+    public float maxSpeed = 4.8f;          // he gets faster every round, but never faster than you
+
+    private NavMeshAgent agent;
+    private Vector3 homePosition;
+    private Transform carryPoint;
+    private Kite carried;
+    private float stunUntil;
+    private float noStealUntil;
+
+    private void Start()
+    {
+        agent = GetComponent<NavMeshAgent>();
+        agent.speed = speed;
+        homePosition = transform.position;
+
+        GameObject point = new GameObject("CarryPoint");
+        carryPoint = point.transform;
+        carryPoint.SetParent(transform, false);
+        carryPoint.localPosition = new Vector3(0f, 2.4f, 0f);
+    }
+
+    private void Update()
+    {
+        animator.SetFloat("Speed", agent.velocity.magnitude);
+        agent.speed = Mathf.Min(speed + 0.35f * Mathf.Max(0, manager.RoundsStarted - 1), maxSpeed);
+
+        // stunned after a tackle
+        if (Time.time < stunUntil)
+        {
+            agent.isStopped = true;
+            animator.SetFloat("Speed", 0f);
+            return;
+        }
+        agent.isStopped = false;
+
+        // the manager can take the kite away (end of round)
+        if (carried != null && !carried.heldByRival) carried = null;
+
+        if (carried != null)
+        {
+            agent.SetDestination(homePosition);
+
+            if (IsCloseToPlayer(tackleDistance))
+            {
+                Kite saved = carried;
+                carried = null;
+                manager.RivalTackled(saved);
+                stunUntil = Time.time + stunTime;
+                noStealUntil = Time.time + stunTime + 4f;    // a short break before he can steal from you again
+                return;
+            }
+
+            if (FlatDistance(transform.position, homePosition) < 1.5f)
+            {
+                Kite delivered = carried;
+                carried = null;
+                manager.RivalDelivered(delivered);
+            }
+            return;
+        }
+
+        // If you carry a kite on his floor, he chases YOU and tries to take it
+        if (manager.PlayerCarrying && Time.time >= noStealUntil && IsCloseToPlayer(40f))
+        {
+            agent.SetDestination(manager.player.position);
+            if (IsCloseToPlayer(stealDistance))
+            {
+                Kite stolen = manager.RivalStealFromPlayer();
+                if (stolen != null)
+                {
+                    carried = stolen;
+                    stolen.transform.SetParent(carryPoint, false);
+                    stolen.transform.localPosition = Vector3.zero;
+                }
+            }
+            return;
+        }
+
+        Kite target = manager.GetGroundRedKite();
+        agent.SetDestination(target != null ? target.transform.position : homePosition);
+
+        if (target == null) return;
+
+        if (FlatDistance(transform.position, target.transform.position) <= catchDistance && manager.RivalPickUp(target))
+        {
+            carried = target;
+            target.transform.SetParent(carryPoint, false);
+            target.transform.localPosition = Vector3.zero;
+        }
+    }
+
+    private bool IsCloseToPlayer(float distance)
+    {
+        Transform p = manager.player;
+        if (Mathf.Abs(p.position.y - transform.position.y) > 2f) return false;
+        return FlatDistance(transform.position, p.position) <= distance;
+    }
+
+    private float FlatDistance(Vector3 a, Vector3 b)
+    {
+        a.y = 0f;
+        b.y = 0f;
+        return Vector3.Distance(a, b);
+    }
+}

@@ -1,0 +1,35 @@
+using UnityEngine;
+using UnityEngine.AI;
+
+[RequireComponent(typeof(NavMeshAgent))]
+public class RivalAI : MonoBehaviour
+{
+    public DeliveryManager manager;
+    public Animator animator;
+    public float catchDistance = 1f;
+
+    private NavMeshAgent agent;
+    private Vector3 homePosition;
+
+    private void Start()
+    {
+        agent = GetComponent<NavMeshAgent>();
+        homePosition = transform.position;
+    }
+
+    private void Update()
+    {
+        Kite target = manager.GetGroundRedKite();
+
+        agent.SetDestination(target != null ? target.transform.position : homePosition);
+        animator.SetFloat("Speed", agent.velocity.magnitude);
+
+        if (target == null) return;
+
+        Vector3 offset = target.transform.position - transform.position;
+        offset.y = 0f;
+
+        if (offset.magnitude <= catchDistance)
+            manager.StealKite(target);
+    }
+}
