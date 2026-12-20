@@ -6,12 +6,10 @@ public class Kite : MonoBehaviour
     public int spawnIndex;
     public bool isRed;
     public bool isGolden;
-    public bool heldByRival;   // true while the rival carries this kite
 
     public void SetRed(bool value)
     {
         isGolden = false;
-        heldByRival = false;
         isRed = value;
         GetComponent<Renderer>().material.color = value ? Color.red : Color.green;
     }

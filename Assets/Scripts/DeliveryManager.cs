@@ -25,12 +25,12 @@ public class DeliveryManager : MonoBehaviour
     public float goldenChance = 0.5f;    // chance of a golden kite in round 3 and later
     public int goldenMultiplier = 2;     // golden kite pays double
 
-    // Two points per floor: ground, first, second
+    // Two points per floor: ground, first, second (each one is near some cover to hide behind)
     private readonly Vector3[] spawnPoints =
     {
-        new Vector3(-6f, 1f, 5f), new Vector3(6f, 1f, 5f),
-        new Vector3(-3f, 5.2f, 17f), new Vector3(3f, 5.2f, 17f),
-        new Vector3(-3f, 9.2f, 17f), new Vector3(3f, 9.2f, 17f)
+        new Vector3(-12f, 1f, -6f), new Vector3(12f, 1f, 4f),
+        new Vector3(-5f, 5.2f, 21f), new Vector3(5f, 5.2f, 21f),
+        new Vector3(-5f, 9.2f, 21f), new Vector3(5f, 9.2f, 21f)
     };
 
     private Kite[] kites;
@@ -53,14 +53,11 @@ public class DeliveryManager : MonoBehaviour
     // Step 2: golden kite and wind gusts
     private bool carriedGolden;
 
-    // Step 3: race against the rival, stun throw
-    public int rivalTarget = 5;              // the rival wins if he delivers this many kites
+    // Step 3: guards that hunt the player, stun throw
     public float throwCooldown = 6f;
-    private int rivalScore;
-    private TMP_Text rivalText;
     private TMP_Text throwLabel;
     private GameObject gameOverPanel;
-    private RivalAI rival;
+    private EnemyAI[] enemies;
     private float nextThrowTime;
     private int roundsStarted;
     private bool windActive;
@@ -74,10 +71,10 @@ public class DeliveryManager : MonoBehaviour
         for (int i = 0; i < spawnPoints.Length; i++)
             SpawnKite(i);
 
-        rival = FindFirstObjectByType<RivalAI>();
+        enemies = FindObjectsByType<EnemyAI>(FindObjectsSortMode.None);
         BuildExtraUi();
         UpdateMoney();
-        ShowMessage("Get ready!");
+        ShowMessage("Get ready! Collect the red kites and hide from the guards!");
         QueueRound(1f);
     }
 
@@ -207,7 +204,7 @@ public class DeliveryManager : MonoBehaviour
 
     public void TryCollect(Kite kite)
     {
-        if (finished || carriedIndex >= 0 || !kite.isRed || kite.heldByRival) return;
+        if (finished || carriedIndex >= 0 || !kite.isRed) return;
 
         carriedIndex = kite.spawnIndex;
         carriedGolden = kite.isGolden;
@@ -281,37 +278,31 @@ public class DeliveryManager : MonoBehaviour
         Destroy(thrown.gameObject, 3f);
     }
 
-    public Kite GetGroundRedKite()
-    {
-        for (int i = 0; i < 2; i++)
-        {
-            if (kites[i] != null && kites[i].isRed && !kites[i].heldByRival) return kites[i];
-        }
-
-        return null;
-    }
-
-    public bool RoundActive { get { return roundActive; } }
-
-    // Shows a big popup from other scripts (the rival)
+    // Shows a big popup from other scripts (the guards)
     public void Announce(string text, Color color)
     {
         ShowPopup(text, color);
     }
 
-    // Throw a kite at the rival: if it flies close to him he is stunned (see ThrownKite)
+    // Throw a kite at a guard: if it flies close to him he is stunned (see ThrownKite)
     public void ThrowStunKite()
     {
         if (finished || Time.time < nextThrowTime) return;
         nextThrowTime = Time.time + throwCooldown;
 
+        // aim assist: throw at the closest guard on the same floor (if one is near)
         Vector3 dir = player.forward;
-        if (rival != null)
+        float closest = 20f;
+        foreach (EnemyAI enemy in enemies)
         {
-            Vector3 toRival = rival.transform.position - player.position;
-            float height = Mathf.Abs(toRival.y);
-            toRival.y = 0f;
-            if (height < 2f && toRival.magnitude < 20f) dir = toRival.normalized;   // aim assist on the same floor
+            Vector3 toEnemy = enemy.transform.position - player.position;
+            float height = Mathf.Abs(toEnemy.y + 1f);   // the player's position is 1 m above his feet
+            toEnemy.y = 0f;
+            if (height < 2f && toEnemy.magnitude < closest)
+            {
+                closest = toEnemy.magnitude;
+                dir = toEnemy.normalized;
+            }
         }
 
         Vector3 start = player.position + dir * 1.2f + Vector3.up * 1.2f;
@@ -321,7 +312,7 @@ public class DeliveryManager : MonoBehaviour
         thrown.GetComponent<Collider>().isTrigger = true;
 
         ThrownKite proj = thrown.gameObject.AddComponent<ThrownKite>();
-        proj.rival = rival;
+        proj.enemies = enemies;
 
         Rigidbody body = thrown.gameObject.AddComponent<Rigidbody>();
         body.useGravity = false;
@@ -331,72 +322,15 @@ public class DeliveryManager : MonoBehaviour
         Destroy(thrown.gameObject, 1.5f);
     }
 
-    public bool PlayerCarrying { get { return carriedIndex >= 0; } }
-    public int RoundsStarted { get { return roundsStarted; } }
-
-    // The rival catches you while you carry a kite and takes it: the kite goes back to its spot as a red kite held by the rival
-    public Kite RivalStealFromPlayer()
+    // A guard touched the player: game over
+    public void PlayerCaught()
     {
-        if (finished || carriedIndex < 0) return null;
-
-        int index = carriedIndex;
-        bool golden = carriedGolden;
-        carriedIndex = -1;
-        carriedGolden = false;
-
-        SpawnKite(index);
-        Kite stolen = kites[index];
-        if (golden) stolen.SetGolden(); else stolen.SetRed(true);
-        stolen.heldByRival = true;
-
-        BreakStreak();
-        ShowMessage("The rival stole the kite you carried! Tackle him to get it back!");
-        ShowPopup("RIVAL STOLE YOUR KITE!", new Color(1f, 0.3f, 0.3f));
-        return stolen;
-    }
-
-    // The rival grabs a red kite: it stays red but cannot be collected by the player any more
-    public bool RivalPickUp(Kite kite)
-    {
-        if (finished || kite == null || !kite.isRed || kite.heldByRival) return false;
-
-        kite.heldByRival = true;
-        ShowMessage("The rival grabbed a kite! Run into him to tackle it back!");
-        ShowPopup("RIVAL GRABBED A KITE!", new Color(1f, 0.55f, 0.1f));
-        return true;
-    }
-
-    // The rival reached his shop: you lose money and your combo
-    public void RivalDelivered(Kite kite)
-    {
-        if (finished) return;   // the game is already won or lost
-
-        ReturnKiteToSpawn(kite);
-        kite.SetRed(false);
-        remaining += payPerKite;
-        rivalScore++;
-        BreakStreak();
-        UpdateMoney();
-        UpdateRivalText();
-        ShowMessage("The rival delivered a kite! Rs " + payPerKite + " added");
-        ShowPopup("RIVAL DELIVERED!  +Rs " + payPerKite + " DEBT", new Color(1f, 0.3f, 0.3f));
-
-        if (rivalScore >= rivalTarget) Lose();
-        else CheckRoundDone();
-    }
-
-    // You ran into the rival while he carried the kite: the kite is back and still red
-    public void RivalTackled(Kite kite)
-    {
-        ReturnKiteToSpawn(kite);
-        ShowMessage("Tackled! The kite is back. The rival is stunned.");
-        ShowPopup("TACKLED!", new Color(0.3f, 1f, 0.5f));
+        if (finished) return;
+        Lose();
     }
 
     private void ReturnKiteToSpawn(Kite kite)
     {
-        kite.heldByRival = false;
-        kite.transform.SetParent(null);
         kite.transform.position = spawnPoints[kite.spawnIndex];
         kite.transform.rotation = kitePrefab.transform.rotation;
     }
@@ -471,26 +405,21 @@ public class DeliveryManager : MonoBehaviour
         finished = true;
         roundActive = false;
         timerText.text = "";
-        if (rival != null) rival.Freeze();   // stop the rival so he cannot "win" during the 3 second wait
+        foreach (EnemyAI enemy in enemies) enemy.Freeze();   // the guards cannot catch you during the 3 second wait
         ShowMessage("Target reached! Going to the rooftops...");
         ShowPopup("TARGET REACHED!", new Color(0.3f, 1f, 0.5f));
         Invoke(nameof(LoadNextLevel), 3f);
     }
 
-    private void UpdateRivalText()
-    {
-        rivalText.text = "RIVAL  " + rivalScore + " / " + rivalTarget;
-        rivalText.color = Color.Lerp(Color.white, new Color(1f, 0.25f, 0.2f), rivalScore / (float)rivalTarget);
-    }
-
-    // The rival delivered enough kites first: game over
+    // Caught by a guard: game over
     private void Lose()
     {
         finished = true;
         roundActive = false;
         timerText.text = "";
-        if (rival != null) rival.Freeze();
-        ShowMessage("The rival won this time...");
+        foreach (EnemyAI enemy in enemies) enemy.Freeze();
+        player.GetComponent<PlayerController>().enabled = false;   // the player cannot move any more
+        ShowMessage("A guard caught you...");
         gameOverPanel.SetActive(true);
     }
 
@@ -576,9 +505,6 @@ public class DeliveryManager : MonoBehaviour
         countdownText.text = "";
         comboText.text = "";
 
-        rivalText = MakeText(parent, "RivalText", 42f, new Vector2(0.5f, 1f), new Vector2(0f, -120f), new Vector2(800f, 60f));
-        UpdateRivalText();
-
         // THROW button (right edge, middle of the screen)
         Image throwImg = MakeBox(parent, "ThrowButton", new Vector2(1f, 0.5f), new Vector2(-30f, 0f), new Vector2(240f, 110f), new Color(0.15f, 0.35f, 0.7f, 0.9f));
         throwImg.raycastTarget = true;
@@ -588,7 +514,7 @@ public class DeliveryManager : MonoBehaviour
         throwLabel = MakeText(throwImg.transform, "Label", 34f, new Vector2(0.5f, 0.5f), Vector2.zero, new Vector2(230f, 100f));
         throwLabel.text = "THROW (F)";
 
-        // GAME OVER panel (hidden until the rival wins)
+        // GAME OVER panel (hidden until a guard catches you)
         Image panel = MakeBox(parent, "GameOverPanel", new Vector2(0.5f, 0.5f), Vector2.zero, new Vector2(4000f, 4000f), new Color(0f, 0f, 0f, 0.82f));
         panel.raycastTarget = true;
         gameOverPanel = panel.gameObject;
@@ -596,7 +522,7 @@ public class DeliveryManager : MonoBehaviour
         title.text = "GAME OVER";
         title.color = new Color(1f, 0.3f, 0.25f);
         TMP_Text sub = MakeText(panel.transform, "Sub", 54f, new Vector2(0.5f, 0.5f), new Vector2(0f, 30f), new Vector2(1500f, 90f));
-        sub.text = "The rival delivered " + rivalTarget + " kites first!";
+        sub.text = "A guard caught you! Stay out of sight.";
 
         MakePanelButton(panel.transform, "TRY AGAIN", new Vector2(-230f, -150f), new Color(0.15f, 0.6f, 0.3f),
             () => SceneManager.LoadScene(SceneManager.GetActiveScene().name));
