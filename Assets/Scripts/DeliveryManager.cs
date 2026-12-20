@@ -236,7 +236,9 @@ public class DeliveryManager : MonoBehaviour
         ThrowKite();
 
         // Pay = base + speed bonus (more time left = bigger bonus), times the combo multiplier
-        float timeFraction = Mathf.Clamp01(deliveryLeft / deliveryTime);
+        // The golden kite only gets 60% of the time, so compare with that (otherwise it can never be FAST)
+        float fullTime = carriedGolden ? deliveryTime * 0.6f : deliveryTime;
+        float timeFraction = Mathf.Clamp01(deliveryLeft / fullTime);
         int speedBonus = Mathf.RoundToInt(timeFraction * maxSpeedBonus);
         int multiplier = 1 + Mathf.Min(streak, 2);           // x1, x2, x3
         int pay = (payPerKite + speedBonus) * multiplier;
@@ -356,7 +358,7 @@ public class DeliveryManager : MonoBehaviour
     // The rival grabs a red kite: it stays red but cannot be collected by the player any more
     public bool RivalPickUp(Kite kite)
     {
-        if (kite == null || !kite.isRed || kite.heldByRival) return false;
+        if (finished || kite == null || !kite.isRed || kite.heldByRival) return false;
 
         kite.heldByRival = true;
         ShowMessage("The rival grabbed a kite! Run into him to tackle it back!");
@@ -367,6 +369,8 @@ public class DeliveryManager : MonoBehaviour
     // The rival reached his shop: you lose money and your combo
     public void RivalDelivered(Kite kite)
     {
+        if (finished) return;   // the game is already won or lost
+
         ReturnKiteToSpawn(kite);
         kite.SetRed(false);
         remaining += payPerKite;
@@ -434,7 +438,8 @@ public class DeliveryManager : MonoBehaviour
         {
             if (kite != null && kite.isRed)
             {
-                if (kite.heldByRival) ReturnKiteToSpawn(kite);
+                // put it back in place and straighten it (a golden kite was left spinning at an angle)
+                ReturnKiteToSpawn(kite);
                 kite.SetRed(false);
                 remaining += payPerKite;
                 BreakStreak();
@@ -466,6 +471,7 @@ public class DeliveryManager : MonoBehaviour
         finished = true;
         roundActive = false;
         timerText.text = "";
+        if (rival != null) rival.Freeze();   // stop the rival so he cannot "win" during the 3 second wait
         ShowMessage("Target reached! Going to the rooftops...");
         ShowPopup("TARGET REACHED!", new Color(0.3f, 1f, 0.5f));
         Invoke(nameof(LoadNextLevel), 3f);

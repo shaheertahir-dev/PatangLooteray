@@ -22,6 +22,7 @@ public class RivalAI : MonoBehaviour
     private Kite carried;
     private float stunUntil;
     private float noStealUntil;
+    private float noTackleUntil;           // right after a steal you cannot tackle him at once
     private float nextSprint;
     private float sprintUntil;
 
@@ -68,7 +69,7 @@ public class RivalAI : MonoBehaviour
         {
             agent.SetDestination(homePosition);
 
-            if (IsCloseToPlayer(tackleDistance))
+            if (Time.time >= noTackleUntil && IsCloseToPlayer(tackleDistance))
             {
                 Kite saved = carried;
                 carried = null;
@@ -99,6 +100,9 @@ public class RivalAI : MonoBehaviour
                     carried = stolen;
                     stolen.transform.SetParent(carryPoint, false);
                     stolen.transform.localPosition = Vector3.zero;
+
+                    // You are still standing next to him, so without this he is tackled on the very next frame
+                    noTackleUntil = Time.time + 1.5f;
                 }
             }
             return;
